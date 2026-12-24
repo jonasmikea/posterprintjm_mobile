@@ -7,6 +7,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.DashPathEffect
+import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Rect
@@ -48,14 +49,58 @@ object PosterPdfExporter {
 
     /** Carrega a imagem com orientação EXIF correta e limite seguro de memória para dispositivos móveis. */
     fun loadBitmapFromUri(context: Context, uri: Uri, maxSidePx: Int = 3600): Bitmap {
+        val tempFile = File.createTempFile("poster_src_", ".img", context.cacheDir)
+        try {
+            val input = context.contentResolver.openInputStream(uri)
+                ?: error("Não foi possível abrir a imagem selecionada.")
+            input.use { src ->
+                FileOutputStream(tempFile).use { dst -> src.copyTo(dst) }
+            }
+            require(tempFile.length() > 0L) { "A imagem selecionada está vazia." }
+
+            val oriented: Bitmap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                runCatching {
+                    val source = ImageDecoder.createSource(tempFile)
+                    ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                        decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                        decoder.isMutableRequired = false
+                        val rawW = info.size.width
+                        val rawH = info.size.height
+                        val longest = max(rawW, rawH)
+                        if (longest > maxSidePx) {
+                            val scale = maxSidePx.toFloat() / longest.toFloat()
+                            decoder.setTargetSize(
+                                max(1, (rawW * scale).roundToInt()),
+                                max(1, (rawH * scale).roundToInt())
+                            )
+                        }
+                    }
+                }.getOrElse {
+                    decodeWithBitmapFactory(tempFile, maxSidePx)
+                }
+            } else {
+                decodeWithBitmapFactory(tempFile, maxSidePx)
+            }
+
+            // Achata transparência sobre fundo branco para impressão limpa
+            val flat = Bitmap.createBitmap(oriented.width, oriented.height, Bitmap.Config.ARGB_8888)
+            val c = Canvas(flat)
+            c.drawColor(Color.WHITE)
+            c.drawBitmap(oriented, 0f, 0f, null)
+            if (oriented != flat) oriented.recycle()
+            return flat
+        } finally {
+            tempFile.delete()
+        }
+    }
+
+    private fun decodeWithBitmapFactory(file: File, maxSidePx: Int): Bitmap {
         val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        context.contentResolver.openInputStream(uri)?.use { stream ->
-            BitmapFactory.decodeStream(stream, null, boundsOpts)
-        } ?: error("Não foi possível abrir a imagem selecionada.")
+        BitmapFactory.decodeFile(file.absolutePath, boundsOpts)
 
         val rawW = boundsOpts.outWidth
         val rawH = boundsOpts.outHeight
-        require(rawW > 0 && rawH > 0) { "Arquivo de imagem inválido." }
+        require(rawW > 0 && rawH > 0) { "Arquivo de imagem inválido ou formato não suportado." }
 
         var inSampleSize = 1
         while (max(rawW / inSampleSize, rawH / inSampleSize) > maxSidePx * 2) {
@@ -66,16 +111,15 @@ object PosterPdfExporter {
             this.inSampleSize = inSampleSize
             inPreferredConfig = Bitmap.Config.ARGB_8888
         }
-        val decoded = context.contentResolver.openInputStream(uri)?.use { stream ->
-            BitmapFactory.decodeStream(stream, null, decodeOpts)
-        } ?: error("Falha ao decodificar a imagem.")
+        val decoded = BitmapFactory.decodeFile(file.absolutePath, decodeOpts)
+            ?: error("Falha ao decodificar a imagem.")
 
-        val orientation = context.contentResolver.openInputStream(uri)?.use { stream ->
-            ExifInterface(stream).getAttributeInt(
+        val orientation = runCatching {
+            ExifInterface(file.absolutePath).getAttributeInt(
                 ExifInterface.TAG_ORIENTATION,
                 ExifInterface.ORIENTATION_NORMAL
             )
-        } ?: ExifInterface.ORIENTATION_NORMAL
+        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
 
         val matrix = Matrix()
         when (orientation) {
@@ -86,21 +130,13 @@ object PosterPdfExporter {
             ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.preScale(1f, -1f)
         }
 
-        val oriented = if (!matrix.isIdentity) {
+        return if (!matrix.isIdentity) {
             Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true).also {
                 if (it != decoded) decoded.recycle()
             }
         } else {
             decoded
         }
-
-        // Achata transparência sobre fundo branco para impressão limpa
-        val flat = Bitmap.createBitmap(oriented.width, oriented.height, Bitmap.Config.ARGB_8888)
-        val c = Canvas(flat)
-        c.drawColor(Color.WHITE)
-        c.drawBitmap(oriented, 0f, 0f, null)
-        if (oriented != flat) oriented.recycle()
-        return flat
     }
 
     fun isTileBlank(bitmap: Bitmap, plan: LayoutPlan, tile: TileRect): Boolean {
